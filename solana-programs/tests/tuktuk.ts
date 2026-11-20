@@ -542,6 +542,32 @@ describe("tuktuk", () => {
         .null;
     });
 
+    it("only raises stale_task_age, even on an empty queue", async () => {
+      const updateStaleTaskAge = (staleTaskAge: number) =>
+        program.methods
+          .updateTaskQueueV0({
+            minCrankReward: null,
+            capacity: null,
+            lookupTables: null,
+            updateAuthority: null,
+            staleTaskAge,
+          })
+          .accounts({ payer: me, updateAuthority: me, taskQueue })
+          .rpc();
+
+      let code: string | undefined;
+      try {
+        await updateStaleTaskAge(50);
+      } catch (e: any) {
+        code = e.error?.errorCode?.code;
+      }
+      expect(code).to.eq("StaleTaskAgeCannotDecrease");
+
+      await updateStaleTaskAge(200);
+      const queue = await program.account.taskQueueV0.fetch(taskQueue);
+      expect(queue.staleTaskAge).to.eq(200);
+    });
+
     it("allows closing a task queue", async () => {
       await program.methods
         .removeQueueAuthorityV0()
