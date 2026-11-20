@@ -989,6 +989,11 @@
       "code": 6033,
       "name": "TaskQueueBelowMinRemaining",
       "msg": "Task queue would hold less than the minimum the caller asked to leave"
+    },
+    {
+      "code": 6034,
+      "name": "MustBeTopLevel",
+      "msg": "run_task_v0 must be called at the top level of the transaction"
     }
   ],
   "types": [

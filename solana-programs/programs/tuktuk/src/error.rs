@@ -71,4 +71,6 @@ pub enum ErrorCode {
     TaskNotQueued,
     #[msg("Task queue would hold less than the minimum the caller asked to leave")]
     TaskQueueBelowMinRemaining,
+    #[msg("run_task_v0 must be called at the top level of the transaction")]
+    MustBeTopLevel,
 }

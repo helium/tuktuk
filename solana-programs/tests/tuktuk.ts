@@ -21,6 +21,7 @@ import {
   Keypair,
   PublicKey,
   SystemProgram,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
   TransactionInstruction,
 } from "@solana/web3.js";
 import chai from "chai";
@@ -484,6 +485,61 @@ describe("tuktuk", () => {
       expect((sim.value.logs || []).join("\n")).to.include("TaskNotQueued");
       // The run errors and reverts, so the task is neither dequeued nor closed.
       expect(await program.account.taskV0.fetchNullable(selfTask)).to.not.be.null;
+    });
+
+    it("only runs a task at the top level of a transaction", async () => {
+      // run_task_v0 must be the top-level instruction, so a call to it by CPI fails.
+      const cpiTaskId = 10;
+      const cpiTask = taskKey(taskQueue, cpiTaskId)[0];
+      const signerSeed = Buffer.from("test");
+      const [crankSigner, signerBump] = customSignerKey(taskQueue, [
+        signerSeed,
+      ]);
+      const cpiRunIx = await program.methods
+        .runTaskV0({ freeTaskIds: [] })
+        .accountsStrict({
+          crankTurner: crankSigner,
+          rentRefund: me,
+          taskQueue,
+          task: cpiTask,
+          systemProgram: SystemProgram.programId,
+          sysvarInstructions: SYSVAR_INSTRUCTIONS_PUBKEY,
+        })
+        .instruction();
+
+      const bumpBuffer = Buffer.alloc(1);
+      bumpBuffer.writeUint8(signerBump);
+      const { transaction: cpiRunTx, remainingAccounts: cpiRunAccounts } =
+        await compileTransaction([cpiRunIx], [[signerSeed, bumpBuffer]]);
+
+      await program.methods
+        .queueTaskV0({
+          id: cpiTaskId,
+          trigger: { now: {} },
+          transaction: { compiledV0: [cpiRunTx] },
+          crankReward: null,
+          freeTasks: 0,
+          description: "cpi run",
+        })
+        .remainingAccounts(cpiRunAccounts)
+        .accounts({ payer: me, taskQueue, task: cpiTask })
+        .rpc();
+
+      const ixs = await runTask({ program, task: cpiTask, crankTurner: me });
+      const tx = toVersionedTx(
+        await populateMissingDraftInfo(provider.connection, {
+          feePayer: me,
+          instructions: ixs,
+        }),
+      );
+      const sim = await provider.connection.simulateTransaction(tx, {
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+      });
+      expect(sim.value.err, "the run should have been rejected").to.not.be.null;
+      expect((sim.value.logs || []).join("\n")).to.include("MustBeTopLevel");
+      expect(await program.account.taskV0.fetchNullable(cpiTask)).to.not.be
+        .null;
     });
 
     it("allows closing a task queue", async () => {
