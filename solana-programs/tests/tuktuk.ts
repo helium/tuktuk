@@ -590,6 +590,54 @@ describe("tuktuk", () => {
       expect(taskQueueAcc).to.be.null;
     });
 
+    it("does not reuse the id of a closed task queue", async () => {
+      const closedId = (await program.account.taskQueueV0.fetch(taskQueue)).id;
+      await program.methods
+        .removeQueueAuthorityV0()
+        .accounts({
+          taskQueue,
+          rentRefund: me,
+          queueAuthority: me,
+        })
+        .rpc();
+      await program.methods
+        .closeTaskQueueV0()
+        .accounts({
+          taskQueue,
+          rentRefund: me,
+          taskQueueNameMapping: taskQueueNameMappingKey(tuktukConfig, name)[0],
+        })
+        .rpc();
+
+      const { nextTaskQueueId } =
+        await program.account.tuktukConfigV0.fetch(tuktukConfig);
+      expect(nextTaskQueueId).to.be.greaterThan(closedId);
+      const newName = makeid(10);
+      const newTaskQueue = taskQueueKey(tuktukConfig, nextTaskQueueId)[0];
+      expect(newTaskQueue.equals(taskQueue)).to.be.false;
+      await program.methods
+        .initializeTaskQueueV0({
+          name: newName,
+          minCrankReward: crankReward,
+          capacity: 10,
+          lookupTables: [],
+          staleTaskAge: 100,
+        })
+        .accounts({
+          tuktukConfig,
+          payer: me,
+          updateAuthority: me,
+          taskQueue: newTaskQueue,
+          taskQueueNameMapping: taskQueueNameMappingKey(
+            tuktukConfig,
+            newName,
+          )[0],
+        })
+        .rpc();
+      expect(await program.account.taskQueueV0.fetchNullable(taskQueue)).to.be
+        .null;
+    });
+
     describe("with a remote transaction", () => {
       let task: PublicKey;
       let signer = Keypair.generate();
