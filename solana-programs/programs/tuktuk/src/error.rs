@@ -73,4 +73,6 @@ pub enum ErrorCode {
     TaskQueueBelowMinRemaining,
     #[msg("run_task_v0 must be called at the top level of the transaction")]
     MustBeTopLevel,
+    #[msg("Task id is not below the task queue's capacity")]
+    TaskIdOutOfRange,
 }

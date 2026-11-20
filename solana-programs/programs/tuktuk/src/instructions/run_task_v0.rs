@@ -592,7 +592,7 @@ pub fn handler<'info>(
         ErrorCode::InvalidTaskId
     );
     require!(
-        task_queue.task_exists(ctx.accounts.task.id),
+        task_queue.task_exists(ctx.accounts.task.id)?,
         ErrorCode::TaskNotQueued
     );
 
@@ -609,11 +609,10 @@ pub fn handler<'info>(
     // Check for duplicate task IDs
     let mut seen_ids = std::collections::HashSet::new();
     for id in args.free_task_ids.clone() {
-        // Strictly less than: id == capacity indexes one byte past the bitmap, which lands on
-        // the name length prefix and shifts every offset the wrapper parses after it.
+        // Range check first, so an out-of-range id keeps failing with InvalidTaskId.
         require_gt!(task_queue.header().capacity, id, ErrorCode::InvalidTaskId);
         // Ensure ID is not already in use in the task queue
-        require!(!task_queue.task_exists(id), ErrorCode::TaskIdAlreadyInUse);
+        require!(!task_queue.task_exists(id)?, ErrorCode::TaskIdAlreadyInUse);
         // Check for duplicates in provided IDs
         require!(seen_ids.insert(id), ErrorCode::DuplicateTaskIds);
     }
@@ -715,7 +714,7 @@ pub fn handler<'info>(
     let task_info = ctx.accounts.task.to_account_info();
     let crank_turner_info = ctx.accounts.crank_turner.to_account_info();
 
-    task_queue.set_task_exists(ctx.accounts.task.id, false);
+    task_queue.set_task_exists(ctx.accounts.task.id, false)?;
 
     // Save the task queue changes
     task_queue.save()?;
@@ -789,7 +788,7 @@ pub fn handler<'info>(
 
         // Apply the changes to the task queue
         for task_id in tasks_to_set {
-            task_queue.set_task_exists(task_id, true);
+            task_queue.set_task_exists(task_id, true)?;
         }
     } else {
         msg!(

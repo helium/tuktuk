@@ -36,9 +36,9 @@ pub fn handler(ctx: Context<DequeuetaskV0>) -> Result<()> {
     // is mid-run (or already dequeued). Refusing keeps a running task from being closed and its PDA
     // re-created as a different task within the same run, which would let a caller forge task shape.
     require!(
-        task_queue.task_exists(ctx.accounts.task.id),
+        task_queue.task_exists(ctx.accounts.task.id)?,
         ErrorCode::TaskNotQueued
     );
-    task_queue.set_task_exists(ctx.accounts.task.id, false);
+    task_queue.set_task_exists(ctx.accounts.task.id, false)?;
     Ok(())
 }
