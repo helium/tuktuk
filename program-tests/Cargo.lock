@@ -6238,7 +6238,7 @@ dependencies = [
 
 [[package]]
 name = "tuktuk"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anchor-lang",
  "anchor-spl",
