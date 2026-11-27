@@ -461,7 +461,7 @@ pub mod task_queue {
     }
 
     pub fn keys(config_key: &Pubkey, config: &TuktukConfigV0) -> Result<Vec<Pubkey>, Error> {
-        let queue_ids = 0..config.next_task_queue_id;
+        let queue_ids = config.min_task_queue_id..config.next_task_queue_id;
         let queue_keys = queue_ids.map(|id| self::key(config_key, id)).collect_vec();
         Ok(queue_keys)
     }
