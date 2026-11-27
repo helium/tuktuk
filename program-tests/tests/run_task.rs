@@ -3351,3 +3351,51 @@ fn only_the_update_authority_frees_task_ids() {
     );
     assert!(task_id_exists(&ctx, 3));
 }
+
+/// A run clears the exists bit of its task before the task's instructions run. Task 0 dequeues
+/// itself, and the dequeue must find the task no longer queued.
+#[test]
+fn a_task_is_not_queued_while_its_instructions_run() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let (task, _) = task_pda(&ctx.task_queue, 0);
+    let seed = b"test".to_vec();
+    let (signer, signer_bump) =
+        Pubkey::find_program_address(&[b"custom", ctx.task_queue.as_ref(), &seed], &tuktuk::ID);
+    let task_queue = ctx.task_queue;
+    add_queue_authority(&mut ctx, task_queue, signer);
+    let (task_queue_authority, _) = queue_authority_pda(&ctx.task_queue, &signer);
+
+    let named = vec![
+        AccountMeta::new(signer, false),
+        AccountMeta::new(ctx.auth.pubkey(), false),
+        AccountMeta::new(ctx.task_queue, false),
+        AccountMeta::new(task, false),
+        AccountMeta::new_readonly(task_queue_authority, false),
+        AccountMeta::new_readonly(tuktuk::ID, false),
+    ];
+    let transaction = CompiledTransactionV0 {
+        num_rw_signers: 1,
+        num_ro_signers: 0,
+        num_rw: 3,
+        accounts: named.iter().map(|m| m.pubkey).collect(),
+        // dequeue_task_v0: queue_authority, rent_refund, task_queue_authority, task_queue, task.
+        instructions: vec![CompiledInstructionV0 {
+            program_id_index: 5,
+            accounts: vec![0, 1, 4, 2, 3],
+            data: tuktuk::instruction::DequeueTaskV0.data(),
+        }],
+        signer_seeds: vec![vec![seed, vec![signer_bump]]],
+    };
+    queue(&mut ctx, 0, TriggerV0::Now, transaction, 0).expect("queue the task");
+
+    let turner = ctx.turner();
+    let result = run_task_named(&mut ctx, 0, &turner, named, vec![], vec![]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskNotQueued),
+        "the task's own dequeue should find its exists bit clear: {:?}",
+        result.as_ref().err().map(|e| (&e.err, &e.meta.logs))
+    );
+    assert!(task_account_exists(&ctx.svm, &task));
+}
