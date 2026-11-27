@@ -4,7 +4,10 @@ use anchor_lang::{
     system_program::{transfer, Transfer},
 };
 
-use crate::state::{TaskQueueNameMappingV0, TaskQueueV0, TuktukConfigV0};
+use crate::{
+    error::ErrorCode,
+    state::{TaskQueueNameMappingV0, TaskQueueV0, TuktukConfigV0},
+};
 
 pub const TESTING: bool = std::option_env!("TESTING").is_some();
 
@@ -91,7 +94,12 @@ pub fn handler(ctx: Context<InitializeTaskQueueV0>, args: InitializeTaskQueueArg
             name: args.name,
             bump_seed: ctx.bumps.task_queue_name_mapping,
         });
-    ctx.accounts.tuktuk_config.next_task_queue_id += 1;
+    ctx.accounts.tuktuk_config.next_task_queue_id = ctx
+        .accounts
+        .tuktuk_config
+        .next_task_queue_id
+        .checked_add(1)
+        .ok_or_else(|| error!(ErrorCode::TaskQueueIdsExhausted))?;
 
     Ok(())
 }

@@ -75,4 +75,6 @@ pub enum ErrorCode {
     MustBeTopLevel,
     #[msg("Task id is not below the task queue's capacity")]
     TaskIdOutOfRange,
+    #[msg("No task queue ids are left to issue")]
+    TaskQueueIdsExhausted,
 }

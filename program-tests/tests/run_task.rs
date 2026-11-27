@@ -3256,6 +3256,57 @@ fn a_task_queue_created_after_the_newest_one_closed_gets_a_new_address() {
 }
 
 #[test]
+fn a_task_queue_is_not_created_when_no_ids_are_left() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let (config, _) = config_pda();
+    let mut exhausted = read_config(&ctx.svm);
+    exhausted.next_task_queue_id = u32::MAX;
+    let mut data = Vec::new();
+    exhausted
+        .try_serialize(&mut data)
+        .expect("serialize the config");
+    let mut account = ctx.svm.get_account(&config).expect("the config account");
+    account.data = data;
+    ctx.svm
+        .set_account(config, account)
+        .expect("write the config");
+
+    let auth = ctx.auth.insecure_clone();
+    let name = "last";
+    let init = Instruction {
+        program_id: tuktuk::ID,
+        accounts: tuktuk::accounts::InitializeTaskQueueV0 {
+            payer: auth.pubkey(),
+            tuktuk_config: config,
+            update_authority: auth.pubkey(),
+            task_queue: task_queue_pda(&config, u32::MAX).0,
+            task_queue_name_mapping: name_mapping_pda(&config, name).0,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: tuktuk::instruction::InitializeTaskQueueV0 {
+            args: tuktuk::InitializeTaskQueueArgsV0 {
+                min_crank_reward: 10_000,
+                name: name.to_string(),
+                capacity: 100,
+                lookup_tables: vec![],
+                stale_task_age: 100_000,
+            },
+        }
+        .data(),
+    };
+    let result = send(&mut ctx.svm, &[init], &auth, &[&auth]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskQueueIdsExhausted),
+        "the last id should not be issued, since the next id would not fit: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(read_config(&ctx.svm).next_task_queue_id, u32::MAX);
+}
+
+#[test]
 fn a_custom_signer_of_a_closed_task_queue_cannot_sign_for_the_task_queue_created_after_it() {
     let mut ctx = setup(100, 10_000, 100_000);
     // An account that only a task of the first queue can sign for. A closed queue's id is not

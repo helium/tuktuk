@@ -999,6 +999,11 @@
       "code": 6035,
       "name": "TaskIdOutOfRange",
       "msg": "Task id is not below the task queue's capacity"
+    },
+    {
+      "code": 6036,
+      "name": "TaskQueueIdsExhausted",
+      "msg": "No task queue ids are left to issue"
     }
   ],
   "types": [
