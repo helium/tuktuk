@@ -3195,3 +3195,159 @@ fn a_task_queue_is_not_created_when_no_ids_are_left() {
     );
     assert_eq!(read_config(&ctx.svm).next_task_queue_id, u32::MAX);
 }
+
+fn read_task_queue(svm: &LiteSVM, task_queue: &Pubkey) -> tuktuk::state::TaskQueueV0 {
+    let account = svm.get_account(task_queue).expect("the task queue account");
+    tuktuk::state::TaskQueueV0::try_deserialize(&mut account.data.as_slice())
+        .expect("deserialize the task queue")
+}
+
+/// Sets the exists bit of `id` with no task account, which is the state that program versions
+/// before 0.2.9 left behind.
+fn orphan_task_id(ctx: &mut Ctx, id: u16) {
+    let mut task_queue = read_task_queue(&ctx.svm, &ctx.task_queue);
+    task_queue
+        .set_task_exists(id, true)
+        .expect("set the exists bit");
+    let mut data = Vec::new();
+    task_queue
+        .try_serialize(&mut data)
+        .expect("serialize the task queue");
+    let mut account = ctx
+        .svm
+        .get_account(&ctx.task_queue)
+        .expect("the task queue account");
+    account.data[..data.len()].copy_from_slice(&data);
+    ctx.svm
+        .set_account(ctx.task_queue, account)
+        .expect("write the task queue");
+}
+
+fn clear_orphaned_task_ids(
+    ctx: &mut Ctx,
+    signer: &Keypair,
+    ids: Vec<u16>,
+    tasks: Vec<Pubkey>,
+) -> SendResult {
+    let mut accounts = tuktuk::accounts::ClearOrphanedTaskIdsV0 {
+        update_authority: signer.pubkey(),
+        task_queue: ctx.task_queue,
+    }
+    .to_account_metas(None);
+    accounts.extend(
+        tasks
+            .into_iter()
+            .map(|t| AccountMeta::new_readonly(t, false)),
+    );
+    let ix = Instruction {
+        program_id: tuktuk::ID,
+        accounts,
+        data: tuktuk::instruction::ClearOrphanedTaskIdsV0 {
+            args: tuktuk::ClearOrphanedTaskIdsArgsV0 { ids },
+        }
+        .data(),
+    };
+    send(&mut ctx.svm, &[ix], signer, &[signer])
+}
+
+fn task_id_exists(ctx: &Ctx, id: u16) -> bool {
+    read_task_queue(&ctx.svm, &ctx.task_queue)
+        .task_exists(id)
+        .expect("id in range")
+}
+
+#[test]
+fn the_update_authority_frees_task_ids_that_have_no_task_account() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    orphan_task_id(&mut ctx, 70);
+    let auth = ctx.auth.insecure_clone();
+    let tasks = vec![
+        task_pda(&ctx.task_queue, 3).0,
+        task_pda(&ctx.task_queue, 70).0,
+    ];
+
+    clear_orphaned_task_ids(&mut ctx, &auth, vec![3, 70], tasks).expect("clear the ids");
+
+    assert!(!task_id_exists(&ctx, 3));
+    assert!(!task_id_exists(&ctx, 70));
+}
+
+#[test]
+fn a_task_id_with_a_task_account_is_not_freed() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    queue(&mut ctx, 0, TriggerV0::Now, returns(vec![]), 0).expect("queue the task");
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 0).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![0], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskAccountExists)
+    );
+    assert!(task_id_exists(&ctx, 0));
+}
+
+#[test]
+fn a_task_id_that_is_not_in_use_is_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 5).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![5], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskNotQueued)
+    );
+}
+
+#[test]
+fn a_task_account_that_is_not_the_pda_of_the_id_is_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    let auth = ctx.auth.insecure_clone();
+    let other = task_pda(&ctx.task_queue, 4).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![3], vec![other]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::InvalidTaskPDA)
+    );
+    assert!(task_id_exists(&ctx, 3));
+}
+
+#[test]
+fn ids_without_one_task_account_each_are_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    orphan_task_id(&mut ctx, 4);
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 3).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![3, 4], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::OrphanedTaskIdCountMismatch)
+    );
+    assert!(task_id_exists(&ctx, 3));
+}
+
+#[test]
+fn only_the_update_authority_frees_task_ids() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    let stranger = ctx.payer();
+    let task = task_pda(&ctx.task_queue, 3).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &stranger, vec![3], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        Some(u32::from(anchor_lang::error::ErrorCode::ConstraintHasOne))
+    );
+    assert!(task_id_exists(&ctx, 3));
+}

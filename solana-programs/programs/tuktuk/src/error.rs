@@ -77,4 +77,8 @@ pub enum ErrorCode {
     TaskIdOutOfRange,
     #[msg("No task queue ids are left to issue")]
     TaskQueueIdsExhausted,
+    #[msg("The task account of this id exists, so the id is in use")]
+    TaskAccountExists,
+    #[msg("The number of task accounts does not match the number of task ids")]
+    OrphanedTaskIdCountMismatch,
 }

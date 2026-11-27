@@ -88,6 +88,42 @@
       "args": []
     },
     {
+      "name": "clear_orphaned_task_ids_v0",
+      "discriminator": [
+        47,
+        3,
+        19,
+        203,
+        152,
+        84,
+        224,
+        243
+      ],
+      "accounts": [
+        {
+          "name": "update_authority",
+          "signer": true,
+          "relations": [
+            "task_queue"
+          ]
+        },
+        {
+          "name": "task_queue",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "ClearOrphanedTaskIdsArgsV0"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "close_task_queue_v0",
       "discriminator": [
         196,
@@ -1004,9 +1040,37 @@
       "code": 6036,
       "name": "TaskQueueIdsExhausted",
       "msg": "No task queue ids are left to issue"
+    },
+    {
+      "code": 6037,
+      "name": "TaskAccountExists",
+      "msg": "The task account of this id exists, so the id is in use"
+    },
+    {
+      "code": 6038,
+      "name": "OrphanedTaskIdCountMismatch",
+      "msg": "The number of task accounts does not match the number of task ids"
     }
   ],
   "types": [
+    {
+      "name": "ClearOrphanedTaskIdsArgsV0",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "ids",
+            "docs": [
+              "The task ids to free. The remaining accounts are the task PDAs of these ids, in the same",
+              "order."
+            ],
+            "type": {
+              "vec": "u16"
+            }
+          }
+        ]
+      }
+    },
     {
       "name": "CompiledInstructionV0",
       "type": {
