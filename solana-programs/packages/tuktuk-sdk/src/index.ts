@@ -26,7 +26,7 @@ export async function getTaskQueueForName(program: Program<Tuktuk>, name: string
   return taskQueueNameMapping.taskQueue;
 }
 
-export async function createTaskQueue(program: Program<Tuktuk>, args: InitializeTaskQueueArgsV0): Promise<MethodsBuilder<Tuktuk, Tuktuk["instructions"][4]>> {
+export async function createTaskQueue(program: Program<Tuktuk>, args: InitializeTaskQueueArgsV0): Promise<MethodsBuilder<Tuktuk, Extract<Tuktuk["instructions"][number], { name: "initializeTaskQueueV0" }>>> {
   const tuktukConfig = await program.account.tuktukConfigV0.fetch(TUKTUK_CONFIG);
   const nextTaskQueueId = tuktukConfig.nextTaskQueueId;
   return program.methods
@@ -51,7 +51,7 @@ export async function queueTask(program: Program<Tuktuk>, {
 }: {
   taskQueue: PublicKey,
   args: Omit<QueueTaskArgsV0, "id">,
-}): Promise<MethodsBuilder<Tuktuk, Tuktuk["instructions"][6]>> {
+}): Promise<MethodsBuilder<Tuktuk, Extract<Tuktuk["instructions"][number], { name: "queueTaskV0" }>>> {
   const taskQueueAcc = await program.account.taskQueueV0.fetch(taskQueue);
   const taskId = nextAvailableTaskIds(
     taskQueueAcc.taskBitmap,
