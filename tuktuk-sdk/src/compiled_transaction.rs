@@ -313,6 +313,13 @@ async fn fetch_remote_transaction(
         .send()
         .await?;
 
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::RemoteTransactionRefused {
+            status: status.as_u16(),
+            body: response.text().await?,
+        });
+    }
     let json: RemoteResponse = response.json().await?;
 
     let remaining_accounts = json
@@ -350,4 +357,45 @@ async fn fetch_remote_transaction(
         signature: signature_bytes,
         lookup_tables,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_refusal_from_the_remote_server_keeps_its_status_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"{"message":"Task not found"}"#;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let result =
+            fetch_remote_transaction(&Pubkey::new_unique(), &Pubkey::new_unique(), &0, &url).await;
+        server.join().unwrap();
+
+        match result {
+            Err(Error::RemoteTransactionRefused { status, body: got }) => {
+                assert_eq!(status, 404);
+                assert_eq!(got, body);
+            }
+            Err(err) => panic!("expected RemoteTransactionRefused, got {err:?}"),
+            Ok(_) => panic!("expected RemoteTransactionRefused, got a transaction"),
+        }
+    }
 }
