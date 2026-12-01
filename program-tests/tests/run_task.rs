@@ -1078,18 +1078,187 @@ fn set_stale_task_age(ctx: &Ctx, stale_task_age: u32) -> Instruction {
 }
 
 #[test]
-fn stale_task_age_can_be_lowered_on_an_empty_queue() {
-    // Nothing was queued under the old value, so nothing is measured against it.
+fn stale_task_age_cannot_be_lowered_on_an_empty_queue() {
+    // stale_task_age may only increase, whether or not the queue holds tasks.
     let mut ctx = setup(100, 10_000, 1_000_000);
     let auth = ctx.auth.insecure_clone();
 
     let lower = set_stale_task_age(&ctx, 0);
     let lowered = send(&mut ctx.svm, &[lower], &auth, &[&auth]);
 
-    assert!(
-        lowered.is_ok(),
-        "an empty queue should take any age: {:?}",
+    assert_eq!(
+        refusal(&lowered),
+        code(tuktuk::error::ErrorCode::StaleTaskAgeCannotDecrease),
+        "lowering stale_task_age on an empty queue should be refused: {:?}",
         lowered.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(
+        code(tuktuk::error::ErrorCode::StaleTaskAgeCannotDecrease),
+        Some(6031),
+        "the refusal should keep the code that callers already know"
+    );
+}
+
+#[test]
+fn a_task_whose_exists_bit_is_clear_does_not_run() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let _ = queue(&mut ctx, 0, TriggerV0::Now, returns(vec![]), 0).expect("queue the task");
+
+    // Clear the task's exists bit, so the queue no longer records the task as queued.
+    let mut account = ctx
+        .svm
+        .get_account(&ctx.task_queue)
+        .expect("the task queue account");
+    account.data[tuktuk::state::TaskQueueDataWrapper::BITMAP_OFFSET] &= !1;
+    ctx.svm
+        .set_account(ctx.task_queue, account)
+        .expect("write the task queue");
+
+    let turner = ctx.turner();
+    let result = run_task(&mut ctx, 0, &turner, vec![], vec![]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskNotQueued),
+        "a task the queue does not record as queued should not run: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(
+        code(tuktuk::error::ErrorCode::TaskNotQueued),
+        Some(6032),
+        "the refusal should keep the code that callers already know"
+    );
+    let (task, _) = task_pda(&ctx.task_queue, 0);
+    assert!(
+        task_account_exists(&ctx.svm, &task),
+        "a refused run should leave the task account in place"
+    );
+}
+
+#[test]
+fn a_task_whose_id_is_not_below_the_capacity_does_not_run() {
+    let capacity = 100u16;
+    let mut ctx = setup(capacity, 10_000, 100_000);
+
+    // The program does not queue a task at this id, so the task account is written directly.
+    let (task, bump_seed) = task_pda(&ctx.task_queue, capacity);
+    let mut data = Vec::new();
+    TaskV0 {
+        task_queue: ctx.task_queue,
+        rent_amount: 0,
+        crank_reward: 0,
+        id: capacity,
+        trigger: TriggerV0::Now,
+        rent_refund: ctx.auth.pubkey(),
+        transaction: TransactionSourceV0::CompiledV0(returns(vec![])),
+        queued_at: 0,
+        bump_seed,
+        free_tasks: 0,
+        description: "t".to_string(),
+    }
+    .try_serialize(&mut data)
+    .expect("serialize the task");
+    let rent = ctx.svm.minimum_balance_for_rent_exemption(data.len());
+    ctx.svm
+        .set_account(
+            task,
+            Account {
+                lamports: rent,
+                data,
+                owner: tuktuk::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .expect("write the task");
+
+    let turner = ctx.turner();
+    let result = run_task(&mut ctx, capacity, &turner, vec![], vec![]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::InvalidTaskId),
+        "a task id at the queue capacity should not run: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(
+        code(tuktuk::error::ErrorCode::InvalidTaskId),
+        Some(6014),
+        "InvalidTaskId should keep its number, 6014"
+    );
+    assert!(
+        task_account_exists(&ctx.svm, &task),
+        "a refused run should leave the task account in place"
+    );
+}
+
+#[test]
+fn a_run_by_cpi_is_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let (task, _) = task_pda(&ctx.task_queue, 0);
+
+    // Task 0 runs itself: its transaction is one run_task_v0 on task 0, signed by a custom PDA of
+    // the queue, so the inner run reaches the program as a CPI.
+    let seed = b"test".to_vec();
+    let (crank_signer, signer_bump) =
+        Pubkey::find_program_address(&[b"custom", ctx.task_queue.as_ref(), &seed], &tuktuk::ID);
+    let inner = tuktuk::accounts::RunTaskV0 {
+        crank_turner: crank_signer,
+        rent_refund: ctx.auth.pubkey(),
+        task_queue: ctx.task_queue,
+        task,
+        system_program: system_program::ID,
+        sysvar_instructions: sysvar::instructions::ID,
+    }
+    .to_account_metas(None);
+    let mut accounts: Vec<Pubkey> = inner.iter().map(|m| m.pubkey).collect();
+    let program_id_index = accounts.len() as u8;
+    accounts.push(tuktuk::ID);
+    let transaction = CompiledTransactionV0 {
+        num_rw_signers: 1,
+        num_ro_signers: 0,
+        num_rw: 3,
+        accounts,
+        instructions: vec![CompiledInstructionV0 {
+            program_id_index,
+            accounts: (0..program_id_index).collect(),
+            data: tuktuk::instruction::RunTaskV0 {
+                args: tuktuk::RunTaskArgsV0 {
+                    free_task_ids: vec![],
+                },
+            }
+            .data(),
+        }],
+        signer_seeds: vec![vec![seed, vec![signer_bump]]],
+    };
+    let _ = queue(&mut ctx, 0, TriggerV0::Now, transaction, 0).expect("queue the task");
+
+    let turner = ctx.turner();
+    let mut named: Vec<AccountMeta> = inner
+        .into_iter()
+        .map(|m| AccountMeta {
+            is_signer: false,
+            ..m
+        })
+        .collect();
+    named.push(AccountMeta::new_readonly(tuktuk::ID, false));
+    let result = run_task_named(&mut ctx, 0, &turner, named, vec![], vec![]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::MustBeTopLevel),
+        "a run reached by CPI should be refused: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(
+        code(tuktuk::error::ErrorCode::MustBeTopLevel),
+        Some(6034),
+        "error codes are append-only and callers match a code by its number, so MustBeTopLevel \
+         stays 6034, after the codes 6000 to 6033"
+    );
+    assert!(
+        task_account_exists(&ctx.svm, &task),
+        "a refused run should leave the task account in place"
     );
 }
 
@@ -2870,4 +3039,449 @@ fn a_withdrawal_to_a_queue_authority_of_a_different_task_queue_is_refused() {
     );
     assert_eq!(lamports(&ctx.svm, &ctx.task_queue), queue_before);
     assert_eq!(lamports(&ctx.svm, &destination), 1_000_000_000);
+}
+
+fn read_config(svm: &LiteSVM) -> TuktukConfigV0 {
+    let account = svm
+        .get_account(&config_pda().0)
+        .expect("the config account");
+    TuktukConfigV0::try_deserialize(&mut account.data.as_slice()).expect("deserialize the config")
+}
+
+/// Close the context's task queue, which is the newest one, then create a task queue as a new
+/// owner. The new queue goes where a client puts it: at the address of the config's
+/// `next_task_queue_id`. The context then holds the new queue and its owner. Returns the address
+/// of the closed queue.
+fn replace_task_queue_as_a_new_owner(ctx: &mut Ctx) -> Pubkey {
+    let closed = ctx.task_queue;
+    let auth = ctx.auth.insecure_clone();
+    let (config, _) = config_pda();
+    let (task_queue_authority, _) = queue_authority_pda(&closed, &auth.pubkey());
+    let remove_authority = Instruction {
+        program_id: tuktuk::ID,
+        accounts: tuktuk::accounts::RemoveQueueAuthorityV0 {
+            payer: auth.pubkey(),
+            rent_refund: auth.pubkey(),
+            update_authority: auth.pubkey(),
+            queue_authority: auth.pubkey(),
+            task_queue_authority,
+            task_queue: closed,
+        }
+        .to_account_metas(None),
+        data: tuktuk::instruction::RemoveQueueAuthorityV0.data(),
+    };
+    // "q" is the name `setup` gave the queue.
+    let (closed_name_mapping, _) = name_mapping_pda(&config, "q");
+    let close = Instruction {
+        program_id: tuktuk::ID,
+        accounts: tuktuk::accounts::CloseTaskQueueV0 {
+            rent_refund: auth.pubkey(),
+            payer: auth.pubkey(),
+            update_authority: auth.pubkey(),
+            tuktuk_config: config,
+            task_queue: closed,
+            task_queue_name_mapping: closed_name_mapping,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: tuktuk::instruction::CloseTaskQueueV0.data(),
+    };
+    send(&mut ctx.svm, &[remove_authority, close], &auth, &[&auth]).expect("close the task queue");
+
+    let owner = Keypair::new();
+    ctx.svm
+        .airdrop(&owner.pubkey(), 1_000_000_000_000)
+        .expect("fund the new owner");
+    let name = "q2";
+    let (task_queue, _) = task_queue_pda(&config, read_config(&ctx.svm).next_task_queue_id);
+    let (task_queue_name_mapping, _) = name_mapping_pda(&config, name);
+    let init = Instruction {
+        program_id: tuktuk::ID,
+        accounts: tuktuk::accounts::InitializeTaskQueueV0 {
+            payer: owner.pubkey(),
+            tuktuk_config: config,
+            update_authority: owner.pubkey(),
+            task_queue,
+            task_queue_name_mapping,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: tuktuk::instruction::InitializeTaskQueueV0 {
+            args: tuktuk::InitializeTaskQueueArgsV0 {
+                min_crank_reward: 10_000,
+                name: name.to_string(),
+                capacity: 100,
+                lookup_tables: vec![],
+                stale_task_age: 100_000,
+            },
+        }
+        .data(),
+    };
+    send(&mut ctx.svm, &[init], &owner, &[&owner]).expect("initialize the new task queue");
+
+    ctx.auth = owner;
+    ctx.task_queue = task_queue;
+    add_queue_authority(ctx, task_queue, ctx.auth.pubkey());
+    closed
+}
+
+#[test]
+fn a_task_queue_created_after_the_newest_one_closed_gets_a_new_address() {
+    let mut ctx = setup(100, 10_000, 100_000);
+
+    let closed = replace_task_queue_as_a_new_owner(&mut ctx);
+
+    assert_ne!(
+        ctx.task_queue, closed,
+        "the new task queue should not get the address of the closed one"
+    );
+    // `setup` created task queue 0 and no other, so the new one is task queue 1.
+    let (config, _) = config_pda();
+    assert_eq!(ctx.task_queue, task_queue_pda(&config, 1).0);
+    assert_eq!(
+        read_config(&ctx.svm).next_task_queue_id,
+        2,
+        "the close of a task queue should not give its id back"
+    );
+}
+
+#[test]
+fn a_task_queue_is_not_created_when_no_ids_are_left() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let (config, _) = config_pda();
+    let mut exhausted = read_config(&ctx.svm);
+    exhausted.next_task_queue_id = u32::MAX;
+    let mut data = Vec::new();
+    exhausted
+        .try_serialize(&mut data)
+        .expect("serialize the config");
+    let mut account = ctx.svm.get_account(&config).expect("the config account");
+    account.data = data;
+    ctx.svm
+        .set_account(config, account)
+        .expect("write the config");
+
+    let auth = ctx.auth.insecure_clone();
+    let name = "last";
+    let init = Instruction {
+        program_id: tuktuk::ID,
+        accounts: tuktuk::accounts::InitializeTaskQueueV0 {
+            payer: auth.pubkey(),
+            tuktuk_config: config,
+            update_authority: auth.pubkey(),
+            task_queue: task_queue_pda(&config, u32::MAX).0,
+            task_queue_name_mapping: name_mapping_pda(&config, name).0,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: tuktuk::instruction::InitializeTaskQueueV0 {
+            args: tuktuk::InitializeTaskQueueArgsV0 {
+                min_crank_reward: 10_000,
+                name: name.to_string(),
+                capacity: 100,
+                lookup_tables: vec![],
+                stale_task_age: 100_000,
+            },
+        }
+        .data(),
+    };
+    let result = send(&mut ctx.svm, &[init], &auth, &[&auth]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskQueueIdsExhausted),
+        "the last id should not be issued, since the next id would not fit: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(read_config(&ctx.svm).next_task_queue_id, u32::MAX);
+}
+
+fn read_task_queue(svm: &LiteSVM, task_queue: &Pubkey) -> tuktuk::state::TaskQueueV0 {
+    let account = svm.get_account(task_queue).expect("the task queue account");
+    tuktuk::state::TaskQueueV0::try_deserialize(&mut account.data.as_slice())
+        .expect("deserialize the task queue")
+}
+
+/// Sets the exists bit of `id` with no task account, which is the state that program versions
+/// before 0.2.8 left behind.
+fn orphan_task_id(ctx: &mut Ctx, id: u16) {
+    let mut task_queue = read_task_queue(&ctx.svm, &ctx.task_queue);
+    task_queue
+        .set_task_exists(id, true)
+        .expect("set the exists bit");
+    let mut data = Vec::new();
+    task_queue
+        .try_serialize(&mut data)
+        .expect("serialize the task queue");
+    let mut account = ctx
+        .svm
+        .get_account(&ctx.task_queue)
+        .expect("the task queue account");
+    account.data[..data.len()].copy_from_slice(&data);
+    ctx.svm
+        .set_account(ctx.task_queue, account)
+        .expect("write the task queue");
+}
+
+fn clear_orphaned_task_ids(
+    ctx: &mut Ctx,
+    signer: &Keypair,
+    ids: Vec<u16>,
+    tasks: Vec<Pubkey>,
+) -> SendResult {
+    let mut accounts = tuktuk::accounts::ClearOrphanedTaskIdsV0 {
+        update_authority: signer.pubkey(),
+        task_queue: ctx.task_queue,
+    }
+    .to_account_metas(None);
+    accounts.extend(
+        tasks
+            .into_iter()
+            .map(|t| AccountMeta::new_readonly(t, false)),
+    );
+    let ix = Instruction {
+        program_id: tuktuk::ID,
+        accounts,
+        data: tuktuk::instruction::ClearOrphanedTaskIdsV0 {
+            args: tuktuk::ClearOrphanedTaskIdsArgsV0 { ids },
+        }
+        .data(),
+    };
+    send(&mut ctx.svm, &[ix], signer, &[signer])
+}
+
+fn task_id_exists(ctx: &Ctx, id: u16) -> bool {
+    read_task_queue(&ctx.svm, &ctx.task_queue)
+        .task_exists(id)
+        .expect("id in range")
+}
+
+#[test]
+fn the_update_authority_frees_task_ids_that_have_no_task_account() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    orphan_task_id(&mut ctx, 70);
+    let auth = ctx.auth.insecure_clone();
+    let tasks = vec![
+        task_pda(&ctx.task_queue, 3).0,
+        task_pda(&ctx.task_queue, 70).0,
+    ];
+
+    clear_orphaned_task_ids(&mut ctx, &auth, vec![3, 70], tasks).expect("clear the ids");
+
+    assert!(!task_id_exists(&ctx, 3));
+    assert!(!task_id_exists(&ctx, 70));
+}
+
+#[test]
+fn a_task_id_with_a_task_account_is_not_freed() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    queue(&mut ctx, 0, TriggerV0::Now, returns(vec![]), 0).expect("queue the task");
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 0).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![0], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskAccountExists)
+    );
+    assert!(task_id_exists(&ctx, 0));
+}
+
+#[test]
+fn a_task_id_whose_task_address_the_program_owns_is_not_freed() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 3).0;
+    ctx.svm
+        .set_account(
+            task,
+            Account {
+                lamports: 1_000_000,
+                data: vec![],
+                owner: tuktuk::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .expect("write the task address");
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![3], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskAccountExists),
+        "only an id whose task address the system program owns has no task account: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert!(task_id_exists(&ctx, 3));
+}
+
+#[test]
+fn a_task_id_that_is_not_in_use_is_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 5).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![5], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskNotQueued)
+    );
+}
+
+#[test]
+fn a_task_account_that_is_not_the_pda_of_the_id_is_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    let auth = ctx.auth.insecure_clone();
+    let other = task_pda(&ctx.task_queue, 4).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![3], vec![other]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::InvalidTaskPDA)
+    );
+    assert!(task_id_exists(&ctx, 3));
+}
+
+#[test]
+fn ids_without_one_task_account_each_are_refused() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    orphan_task_id(&mut ctx, 4);
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 3).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![3, 4], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::OrphanedTaskIdCountMismatch)
+    );
+    assert!(task_id_exists(&ctx, 3));
+}
+
+#[test]
+fn only_the_update_authority_frees_task_ids() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    let stranger = ctx.payer();
+    let task = task_pda(&ctx.task_queue, 3).0;
+
+    let result = clear_orphaned_task_ids(&mut ctx, &stranger, vec![3], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        Some(u32::from(anchor_lang::error::ErrorCode::ConstraintHasOne))
+    );
+    assert!(task_id_exists(&ctx, 3));
+}
+
+/// A run clears the exists bit of its task before the task's instructions run. Task 0 dequeues
+/// itself, and the dequeue must find the task no longer queued.
+#[test]
+fn a_task_is_not_queued_while_its_instructions_run() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let (task, _) = task_pda(&ctx.task_queue, 0);
+    let seed = b"test".to_vec();
+    let (signer, signer_bump) =
+        Pubkey::find_program_address(&[b"custom", ctx.task_queue.as_ref(), &seed], &tuktuk::ID);
+    let task_queue = ctx.task_queue;
+    add_queue_authority(&mut ctx, task_queue, signer);
+    let (task_queue_authority, _) = queue_authority_pda(&ctx.task_queue, &signer);
+
+    let named = vec![
+        AccountMeta::new(signer, false),
+        AccountMeta::new(ctx.auth.pubkey(), false),
+        AccountMeta::new(ctx.task_queue, false),
+        AccountMeta::new(task, false),
+        AccountMeta::new_readonly(task_queue_authority, false),
+        AccountMeta::new_readonly(tuktuk::ID, false),
+    ];
+    let transaction = CompiledTransactionV0 {
+        num_rw_signers: 1,
+        num_ro_signers: 0,
+        num_rw: 3,
+        accounts: named.iter().map(|m| m.pubkey).collect(),
+        // dequeue_task_v0: queue_authority, rent_refund, task_queue_authority, task_queue, task.
+        instructions: vec![CompiledInstructionV0 {
+            program_id_index: 5,
+            accounts: vec![0, 1, 4, 2, 3],
+            data: tuktuk::instruction::DequeueTaskV0.data(),
+        }],
+        signer_seeds: vec![vec![seed, vec![signer_bump]]],
+    };
+    queue(&mut ctx, 0, TriggerV0::Now, transaction, 0).expect("queue the task");
+
+    let turner = ctx.turner();
+    let result = run_task_named(&mut ctx, 0, &turner, named, vec![], vec![]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskNotQueued),
+        "the task's own dequeue should find its exists bit clear: {:?}",
+        result.as_ref().err().map(|e| (&e.err, &e.meta.logs))
+    );
+    assert!(task_account_exists(&ctx.svm, &task));
+}
+
+#[test]
+fn custom_signer_seeds_sign_only_for_the_task_queue_that_derived_them() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let seed = b"seed".to_vec();
+    let (signer, signer_bump) =
+        Pubkey::find_program_address(&[b"custom", ctx.task_queue.as_ref(), &seed], &tuktuk::ID);
+    ctx.svm
+        .airdrop(&signer, 1_000_000_000)
+        .expect("fund the signer");
+
+    replace_task_queue_as_a_new_owner(&mut ctx);
+    // The seeds must also make an address under the new queue, so that the refusal below is
+    // about the signature and not about the seeds.
+    Pubkey::create_program_address(
+        &[b"custom", ctx.task_queue.as_ref(), &seed, &[signer_bump]],
+        &tuktuk::ID,
+    )
+    .expect("the seeds should make an address under the new task queue");
+
+    let destination = Pubkey::new_unique();
+    let transaction = CompiledTransactionV0 {
+        num_rw_signers: 1,
+        num_ro_signers: 0,
+        num_rw: 1,
+        accounts: vec![signer, destination, system_program::ID],
+        instructions: vec![CompiledInstructionV0 {
+            program_id_index: 2,
+            accounts: vec![0, 1],
+            data: solana_sdk::system_instruction::transfer(&signer, &destination, 500_000_000).data,
+        }],
+        signer_seeds: vec![vec![seed, vec![signer_bump]]],
+    };
+    let _ = queue(&mut ctx, 0, TriggerV0::Now, transaction, 0).expect("queue the task");
+    let turner = ctx.turner();
+    let named = vec![
+        AccountMeta::new(signer, false),
+        AccountMeta::new(destination, false),
+        AccountMeta::new_readonly(system_program::ID, false),
+    ];
+    let result = run_task_named(&mut ctx, 0, &turner, named, vec![], vec![]);
+
+    assert!(
+        matches!(
+            result.as_ref().err().map(|e| &e.err),
+            Some(TransactionError::InstructionError(
+                _,
+                InstructionError::MissingRequiredSignature
+            ))
+        ),
+        "a task of another task queue should not sign as the signer: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(lamports(&ctx.svm, &signer), 1_000_000_000);
+    assert_eq!(lamports(&ctx.svm, &destination), 0);
 }

@@ -76,6 +76,16 @@ impl TimedTask {
                 info!("lookup table accounts, removing from queue");
                 self.handle_completion(ctx, None, 0).await
             }
+            // A remote server refuses a task that is closed or replaced, and a retry gets the
+            // same answer. The chain, not the server's reply, decides that the task is gone.
+            _ if self.is_closed_or_replaced(&ctx).await => {
+                info!(?self.task_key, "task closed or replaced, removing from queue");
+                self.release_task_ids(&ctx).await?;
+                TASKS_FAILED
+                    .with_label_values(&[self.task_queue_name.as_str(), "ClosedOrReplaced"])
+                    .inc();
+                Ok(())
+            }
             _ => {
                 self.handle_completion(
                     ctx,
@@ -87,6 +97,41 @@ impl TimedTask {
                 .await
             }
         }
+    }
+
+    /// A failed read proves nothing, so it counts as not gone and the task is retried.
+    async fn is_closed_or_replaced(&self, ctx: &TaskContext) -> bool {
+        match ctx
+            .rpc_client
+            .anchor_account::<TaskV0>(&self.task_key)
+            .await
+        {
+            Ok(None) => true,
+            Ok(Some(task)) => task.queued_at != self.task.queued_at,
+            Err(_) => false,
+        }
+    }
+
+    async fn release_task_ids(&self, ctx: &TaskContext) -> anyhow::Result<()> {
+        ctx.task_state_client
+            .remove_in_progress_tasks(
+                self.task_queue_key,
+                self.in_flight_task_ids.iter().cloned().collect(),
+            )
+            .await;
+        let task_ids = ctx
+            .task_state_client
+            .get_in_progress_tasks(self.task_queue_key)
+            .await
+            .map_err(|_| anyhow::anyhow!("task state channel closed"))?;
+        TASK_IDS_RESERVED
+            .with_label_values(&[self.task_queue_name.as_str()])
+            .set(task_ids.len() as i64);
+
+        TASKS_IN_PROGRESS
+            .with_label_values(&[self.task_queue_name.as_str()])
+            .dec();
+        Ok(())
     }
 
     pub async fn process(&mut self, ctx: Arc<TaskContext>) -> anyhow::Result<()> {
@@ -191,24 +236,7 @@ impl TimedTask {
         err: Option<TransactionQueueError>,
         tx_fee: u64,
     ) -> anyhow::Result<()> {
-        ctx.task_state_client
-            .remove_in_progress_tasks(
-                self.task_queue_key,
-                self.in_flight_task_ids.iter().cloned().collect(),
-            )
-            .await;
-        let task_ids = ctx
-            .task_state_client
-            .get_in_progress_tasks(self.task_queue_key)
-            .await
-            .map_err(|_| anyhow::anyhow!("task state channel closed"))?;
-        TASK_IDS_RESERVED
-            .with_label_values(&[self.task_queue_name.as_str()])
-            .set(task_ids.len() as i64);
-
-        TASKS_IN_PROGRESS
-            .with_label_values(&[self.task_queue_name.as_str()])
-            .dec();
+        self.release_task_ids(&ctx).await?;
 
         // Record the result
         ctx.profitability

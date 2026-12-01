@@ -71,4 +71,14 @@ pub enum ErrorCode {
     TaskNotQueued,
     #[msg("Task queue would hold less than the minimum the caller asked to leave")]
     TaskQueueBelowMinRemaining,
+    #[msg("run_task_v0 must be called at the top level of the transaction")]
+    MustBeTopLevel,
+    #[msg("Task id is not below the task queue's capacity")]
+    TaskIdOutOfRange,
+    #[msg("No task queue ids are left to issue")]
+    TaskQueueIdsExhausted,
+    #[msg("The task account of this id exists, so the id is in use")]
+    TaskAccountExists,
+    #[msg("The number of task accounts does not match the number of task ids")]
+    OrphanedTaskIdCountMismatch,
 }

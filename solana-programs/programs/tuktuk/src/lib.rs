@@ -78,6 +78,13 @@ pub mod tuktuk {
     ) -> Result<()> {
         withdraw_task_queue_surplus_v0::handler(ctx, args)
     }
+
+    pub fn clear_orphaned_task_ids_v0<'info>(
+        ctx: Context<'_, '_, '_, 'info, ClearOrphanedTaskIdsV0<'info>>,
+        args: ClearOrphanedTaskIdsArgsV0,
+    ) -> Result<()> {
+        clear_orphaned_task_ids_v0::handler(ctx, args)
+    }
 }
 
 #[derive(Accounts)]

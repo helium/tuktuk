@@ -55,13 +55,13 @@ pub fn handler(ctx: Context<QueueTaskV0>, args: QueueTaskArgsV0) -> Result<()> {
     let mut task_queue = TaskQueueDataWrapper::new(*task_queue_data)?;
 
     // Validate constraints that were removed from the account struct
-    // Range check first -- task_exists indexes the bitmap unchecked.
+    // Range check first, so an out-of-range id keeps failing with InvalidTaskId.
     require!(
         args.id < task_queue.header().capacity,
         ErrorCode::InvalidTaskId
     );
     require!(
-        !task_queue.task_exists(args.id),
+        !task_queue.task_exists(args.id)?,
         ErrorCode::TaskAlreadyExists
     );
 
@@ -101,7 +101,7 @@ pub fn handler(ctx: Context<QueueTaskV0>, args: QueueTaskArgsV0) -> Result<()> {
     });
 
     // Update the task queue bitmap and metadata
-    task_queue.set_task_exists(args.id, true);
+    task_queue.set_task_exists(args.id, true)?;
     task_queue.header_mut().updated_at = Clock::get()?.unix_timestamp;
     task_queue.save()?;
 

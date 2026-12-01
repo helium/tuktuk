@@ -21,6 +21,7 @@ import {
   Keypair,
   PublicKey,
   SystemProgram,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
   TransactionInstruction,
 } from "@solana/web3.js";
 import chai from "chai";
@@ -486,6 +487,87 @@ describe("tuktuk", () => {
       expect(await program.account.taskV0.fetchNullable(selfTask)).to.not.be.null;
     });
 
+    it("only runs a task at the top level of a transaction", async () => {
+      // run_task_v0 must be the top-level instruction, so a call to it by CPI fails.
+      const cpiTaskId = 10;
+      const cpiTask = taskKey(taskQueue, cpiTaskId)[0];
+      const signerSeed = Buffer.from("test");
+      const [crankSigner, signerBump] = customSignerKey(taskQueue, [
+        signerSeed,
+      ]);
+      const cpiRunIx = await program.methods
+        .runTaskV0({ freeTaskIds: [] })
+        .accountsStrict({
+          crankTurner: crankSigner,
+          rentRefund: me,
+          taskQueue,
+          task: cpiTask,
+          systemProgram: SystemProgram.programId,
+          sysvarInstructions: SYSVAR_INSTRUCTIONS_PUBKEY,
+        })
+        .instruction();
+
+      const bumpBuffer = Buffer.alloc(1);
+      bumpBuffer.writeUint8(signerBump);
+      const { transaction: cpiRunTx, remainingAccounts: cpiRunAccounts } =
+        await compileTransaction([cpiRunIx], [[signerSeed, bumpBuffer]]);
+
+      await program.methods
+        .queueTaskV0({
+          id: cpiTaskId,
+          trigger: { now: {} },
+          transaction: { compiledV0: [cpiRunTx] },
+          crankReward: null,
+          freeTasks: 0,
+          description: "cpi run",
+        })
+        .remainingAccounts(cpiRunAccounts)
+        .accounts({ payer: me, taskQueue, task: cpiTask })
+        .rpc();
+
+      const ixs = await runTask({ program, task: cpiTask, crankTurner: me });
+      const tx = toVersionedTx(
+        await populateMissingDraftInfo(provider.connection, {
+          feePayer: me,
+          instructions: ixs,
+        }),
+      );
+      const sim = await provider.connection.simulateTransaction(tx, {
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+      });
+      expect(sim.value.err, "the run should have been rejected").to.not.be.null;
+      expect((sim.value.logs || []).join("\n")).to.include("MustBeTopLevel");
+      expect(await program.account.taskV0.fetchNullable(cpiTask)).to.not.be
+        .null;
+    });
+
+    it("only raises stale_task_age, even on an empty queue", async () => {
+      const updateStaleTaskAge = (staleTaskAge: number) =>
+        program.methods
+          .updateTaskQueueV0({
+            minCrankReward: null,
+            capacity: null,
+            lookupTables: null,
+            updateAuthority: null,
+            staleTaskAge,
+          })
+          .accounts({ payer: me, updateAuthority: me, taskQueue })
+          .rpc();
+
+      let code: string | undefined;
+      try {
+        await updateStaleTaskAge(50);
+      } catch (e: any) {
+        code = e.error?.errorCode?.code;
+      }
+      expect(code).to.eq("StaleTaskAgeCannotDecrease");
+
+      await updateStaleTaskAge(200);
+      const queue = await program.account.taskQueueV0.fetch(taskQueue);
+      expect(queue.staleTaskAge).to.eq(200);
+    });
+
     it("allows closing a task queue", async () => {
       await program.methods
         .removeQueueAuthorityV0()
@@ -506,6 +588,54 @@ describe("tuktuk", () => {
       const taskQueueAcc =
         await program.account.taskQueueV0.fetchNullable(taskQueue);
       expect(taskQueueAcc).to.be.null;
+    });
+
+    it("does not reuse the id of a closed task queue", async () => {
+      const closedId = (await program.account.taskQueueV0.fetch(taskQueue)).id;
+      await program.methods
+        .removeQueueAuthorityV0()
+        .accounts({
+          taskQueue,
+          rentRefund: me,
+          queueAuthority: me,
+        })
+        .rpc();
+      await program.methods
+        .closeTaskQueueV0()
+        .accounts({
+          taskQueue,
+          rentRefund: me,
+          taskQueueNameMapping: taskQueueNameMappingKey(tuktukConfig, name)[0],
+        })
+        .rpc();
+
+      const { nextTaskQueueId } =
+        await program.account.tuktukConfigV0.fetch(tuktukConfig);
+      expect(nextTaskQueueId).to.be.greaterThan(closedId);
+      const newName = makeid(10);
+      const newTaskQueue = taskQueueKey(tuktukConfig, nextTaskQueueId)[0];
+      expect(newTaskQueue.equals(taskQueue)).to.be.false;
+      await program.methods
+        .initializeTaskQueueV0({
+          name: newName,
+          minCrankReward: crankReward,
+          capacity: 10,
+          lookupTables: [],
+          staleTaskAge: 100,
+        })
+        .accounts({
+          tuktukConfig,
+          payer: me,
+          updateAuthority: me,
+          taskQueue: newTaskQueue,
+          taskQueueNameMapping: taskQueueNameMappingKey(
+            tuktukConfig,
+            newName,
+          )[0],
+        })
+        .rpc();
+      expect(await program.account.taskQueueV0.fetchNullable(taskQueue)).to.be
+        .null;
     });
 
     describe("with a remote transaction", () => {

@@ -2,7 +2,7 @@
   "address": "tuktukUrfhXT6ZT77QTU8RQtvgL967uRuVagWF57zVA",
   "metadata": {
     "name": "tuktuk",
-    "version": "0.2.12",
+    "version": "0.2.14",
     "spec": "0.1.0",
     "description": "Created with Anchor"
   },
@@ -86,6 +86,42 @@
         }
       ],
       "args": []
+    },
+    {
+      "name": "clear_orphaned_task_ids_v0",
+      "discriminator": [
+        47,
+        3,
+        19,
+        203,
+        152,
+        84,
+        224,
+        243
+      ],
+      "accounts": [
+        {
+          "name": "update_authority",
+          "signer": true,
+          "relations": [
+            "task_queue"
+          ]
+        },
+        {
+          "name": "task_queue",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "ClearOrphanedTaskIdsArgsV0"
+            }
+          }
+        }
+      ]
     },
     {
       "name": "close_task_queue_v0",
@@ -989,9 +1025,52 @@
       "code": 6033,
       "name": "TaskQueueBelowMinRemaining",
       "msg": "Task queue would hold less than the minimum the caller asked to leave"
+    },
+    {
+      "code": 6034,
+      "name": "MustBeTopLevel",
+      "msg": "run_task_v0 must be called at the top level of the transaction"
+    },
+    {
+      "code": 6035,
+      "name": "TaskIdOutOfRange",
+      "msg": "Task id is not below the task queue's capacity"
+    },
+    {
+      "code": 6036,
+      "name": "TaskQueueIdsExhausted",
+      "msg": "No task queue ids are left to issue"
+    },
+    {
+      "code": 6037,
+      "name": "TaskAccountExists",
+      "msg": "The task account of this id exists, so the id is in use"
+    },
+    {
+      "code": 6038,
+      "name": "OrphanedTaskIdCountMismatch",
+      "msg": "The number of task accounts does not match the number of task ids"
     }
   ],
   "types": [
+    {
+      "name": "ClearOrphanedTaskIdsArgsV0",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "ids",
+            "docs": [
+              "The task ids to free. The remaining accounts are the task PDAs of these ids, in the same",
+              "order."
+            ],
+            "type": {
+              "vec": "u16"
+            }
+          }
+        ]
+      }
+    },
     {
       "name": "CompiledInstructionV0",
       "type": {

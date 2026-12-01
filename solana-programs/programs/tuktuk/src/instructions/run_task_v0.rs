@@ -4,7 +4,7 @@ use anchor_lang::{
         self,
         entrypoint::MAX_PERMITTED_DATA_INCREASE,
         hash::hash,
-        instruction::Instruction,
+        instruction::{get_stack_height, Instruction, TRANSACTION_LEVEL_STACK_HEIGHT},
         sysvar::instructions::{
             load_current_index_checked, load_instruction_at_checked, ID as IX_ID,
         },
@@ -563,6 +563,13 @@ pub fn handler<'info>(
     ctx: Context<'_, '_, '_, 'info, RunTaskV0<'info>>,
     args: RunTaskArgsV0,
 ) -> Result<()> {
+    // run_task_v0 must be the top-level instruction of the transaction.
+    require_eq!(
+        get_stack_height(),
+        TRANSACTION_LEVEL_STACK_HEIGHT,
+        ErrorCode::MustBeTopLevel
+    );
+
     let now = Clock::get()?.unix_timestamp;
     let task_time = match ctx.accounts.task.trigger {
         TriggerV0::Now => now,
@@ -574,6 +581,20 @@ pub fn handler<'info>(
     let task_queue_min_lamports = Rent::get()?.minimum_balance(task_queue_account_info.data_len());
     let mut task_queue_data = task_queue_account_info.try_borrow_mut_data()?;
     let mut task_queue = TaskQueueDataWrapper::new(*task_queue_data)?;
+
+    // Only a queued task may run. Its exists bit is the queue's record that it is queued, and a
+    // run clears it.
+    // The capacity check keeps an id that has no bit in this queue's bitmap out of the bitmap
+    // read below, so such a task fails with InvalidTaskId and not with TaskIdOutOfRange.
+    require_gt!(
+        task_queue.header().capacity,
+        ctx.accounts.task.id,
+        ErrorCode::InvalidTaskId
+    );
+    require!(
+        task_queue.task_exists(ctx.accounts.task.id)?,
+        ErrorCode::TaskNotQueued
+    );
 
     task_queue.header_mut().updated_at = now;
 
@@ -588,11 +609,10 @@ pub fn handler<'info>(
     // Check for duplicate task IDs
     let mut seen_ids = std::collections::HashSet::new();
     for id in args.free_task_ids.clone() {
-        // Strictly less than: id == capacity indexes one byte past the bitmap, which lands on
-        // the name length prefix and shifts every offset the wrapper parses after it.
+        // Range check first, so an out-of-range id keeps failing with InvalidTaskId.
         require_gt!(task_queue.header().capacity, id, ErrorCode::InvalidTaskId);
         // Ensure ID is not already in use in the task queue
-        require!(!task_queue.task_exists(id), ErrorCode::TaskIdAlreadyInUse);
+        require!(!task_queue.task_exists(id)?, ErrorCode::TaskIdAlreadyInUse);
         // Check for duplicates in provided IDs
         require!(seen_ids.insert(id), ErrorCode::DuplicateTaskIds);
     }
@@ -694,7 +714,7 @@ pub fn handler<'info>(
     let task_info = ctx.accounts.task.to_account_info();
     let crank_turner_info = ctx.accounts.crank_turner.to_account_info();
 
-    task_queue.set_task_exists(ctx.accounts.task.id, false);
+    task_queue.set_task_exists(ctx.accounts.task.id, false)?;
 
     // Save the task queue changes
     task_queue.save()?;
@@ -768,7 +788,7 @@ pub fn handler<'info>(
 
         // Apply the changes to the task queue
         for task_id in tasks_to_set {
-            task_queue.set_task_exists(task_id, true);
+            task_queue.set_task_exists(task_id, true)?;
         }
     } else {
         msg!(

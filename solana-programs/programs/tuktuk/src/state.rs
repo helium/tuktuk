@@ -1,6 +1,8 @@
 use anchor_lang::prelude::*;
 use borsh::{BorshDeserialize, BorshSerialize};
 
+use crate::error::ErrorCode;
+
 #[account]
 #[derive(Default, InitSpace)]
 pub struct TuktukConfigV0 {
@@ -88,22 +90,19 @@ macro_rules! task_seeds {
 }
 
 impl TaskQueueV0 {
-    pub fn task_exists(&self, task_idx: u16) -> bool {
-        self.task_bitmap[task_idx as usize / 8] & (1 << (task_idx % 8)) != 0
+    pub fn task_exists(&self, task_idx: u16) -> Result<bool> {
+        require_gt!(self.capacity, task_idx, ErrorCode::TaskIdOutOfRange);
+        Ok(self.task_bitmap[task_idx as usize / 8] & (1 << (task_idx % 8)) != 0)
     }
 
-    /// Whether the queue holds no tasks at all. The bitmap is the record of which ids are taken,
-    /// so no bit set is no task.
-    pub fn holds_no_tasks(&self) -> bool {
-        self.task_bitmap.iter().all(|byte| *byte == 0)
-    }
-
-    pub fn set_task_exists(&mut self, task_idx: u16, exists: bool) {
+    pub fn set_task_exists(&mut self, task_idx: u16, exists: bool) -> Result<()> {
+        require_gt!(self.capacity, task_idx, ErrorCode::TaskIdOutOfRange);
         if exists {
             self.task_bitmap[task_idx as usize / 8] |= 1 << (task_idx % 8);
         } else {
             self.task_bitmap[task_idx as usize / 8] &= !(1 << (task_idx % 8));
         }
+        Ok(())
     }
 }
 
@@ -185,14 +184,17 @@ impl<'a> TaskQueueDataWrapper<'a> {
     }
 
     /// Check if a task exists at the given index
-    pub fn task_exists(&self, task_idx: u16) -> bool {
+    pub fn task_exists(&self, task_idx: u16) -> Result<bool> {
+        // Capacity, not the bitmap length: the bitmap rounds up to a whole byte.
+        require_gt!(self.header.capacity, task_idx, ErrorCode::TaskIdOutOfRange);
         let byte_idx = self.bitmap_offset + (task_idx as usize / 8);
         let bit_idx = task_idx % 8;
-        self.data[byte_idx] & (1 << bit_idx) != 0
+        Ok(self.data[byte_idx] & (1 << bit_idx) != 0)
     }
 
     /// Set whether a task exists at the given index
-    pub fn set_task_exists(&mut self, task_idx: u16, exists: bool) {
+    pub fn set_task_exists(&mut self, task_idx: u16, exists: bool) -> Result<()> {
+        require_gt!(self.header.capacity, task_idx, ErrorCode::TaskIdOutOfRange);
         let byte_idx = self.bitmap_offset + (task_idx as usize / 8);
         let bit_idx = task_idx % 8;
         if exists {
@@ -200,6 +202,7 @@ impl<'a> TaskQueueDataWrapper<'a> {
         } else {
             self.data[byte_idx] &= !(1 << bit_idx);
         }
+        Ok(())
     }
 
     /// Get the stale task age
@@ -354,5 +357,87 @@ impl TransactionSourceV0 {
                 4 + 32 + 4 + url.len() // 4 bytes for string length prefix
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Not a multiple of 8, so the last bitmap byte has bits past capacity.
+    const CAPACITY: u16 = 13;
+
+    fn queue() -> TaskQueueV0 {
+        TaskQueueV0 {
+            capacity: CAPACITY,
+            task_bitmap: vec![0; CAPACITY.div_ceil(8) as usize],
+            name: "queue".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn serialized_queue() -> Vec<u8> {
+        let mut data = Vec::new();
+        queue().try_serialize(&mut data).unwrap();
+        data
+    }
+
+    fn error_code(err: Error) -> u32 {
+        match err {
+            Error::AnchorError(e) => e.error_code_number,
+            Error::ProgramError(e) => panic!("unexpected program error {e:?}"),
+        }
+    }
+
+    #[test]
+    fn task_queue_bitmap_accepts_last_id_below_capacity() {
+        let mut queue = queue();
+        queue.set_task_exists(CAPACITY - 1, true).unwrap();
+        assert!(queue.task_exists(CAPACITY - 1).unwrap());
+        queue.set_task_exists(CAPACITY - 1, false).unwrap();
+        assert!(!queue.task_exists(CAPACITY - 1).unwrap());
+    }
+
+    #[test]
+    fn task_queue_bitmap_rejects_id_at_capacity() {
+        let mut queue = queue();
+        let out_of_range = u32::from(ErrorCode::TaskIdOutOfRange);
+        assert_eq!(out_of_range, 6035);
+        assert_eq!(
+            error_code(queue.task_exists(CAPACITY).unwrap_err()),
+            out_of_range
+        );
+        assert_eq!(
+            error_code(queue.set_task_exists(CAPACITY, true).unwrap_err()),
+            out_of_range
+        );
+        assert!(queue.task_bitmap.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn wrapper_bitmap_accepts_last_id_below_capacity() {
+        let mut data = serialized_queue();
+        let mut wrapper = TaskQueueDataWrapper::new(&mut data).unwrap();
+        wrapper.set_task_exists(CAPACITY - 1, true).unwrap();
+        assert!(wrapper.task_exists(CAPACITY - 1).unwrap());
+        wrapper.set_task_exists(CAPACITY - 1, false).unwrap();
+        assert!(!wrapper.task_exists(CAPACITY - 1).unwrap());
+    }
+
+    #[test]
+    fn wrapper_bitmap_rejects_id_at_capacity() {
+        let mut data = serialized_queue();
+        let before = data.clone();
+        let mut wrapper = TaskQueueDataWrapper::new(&mut data).unwrap();
+        let out_of_range = u32::from(ErrorCode::TaskIdOutOfRange);
+        assert_eq!(
+            error_code(wrapper.task_exists(CAPACITY).unwrap_err()),
+            out_of_range
+        );
+        assert_eq!(
+            error_code(wrapper.set_task_exists(CAPACITY, true).unwrap_err()),
+            out_of_range
+        );
+        assert_eq!(data, before);
     }
 }

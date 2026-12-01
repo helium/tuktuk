@@ -30,6 +30,8 @@ pub enum Error {
     PriceArithmeticError,
     #[error("Failed to fetch remote transaction: {0}")]
     FetchRemoteTransactionError(#[from] reqwest::Error),
+    #[error("Remote transaction server refused the task with HTTP {status}: {body}")]
+    RemoteTransactionRefused { status: u16, body: String },
     #[error("Failed to decode base64")]
     DecodeBase64Error(#[from] base64::DecodeError),
     #[error("Invalid transaction: {0}")]
