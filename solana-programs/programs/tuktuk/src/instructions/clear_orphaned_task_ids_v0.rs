@@ -9,7 +9,7 @@ pub struct ClearOrphanedTaskIdsArgsV0 {
     pub ids: Vec<u16>,
 }
 
-/// Clears the exists bit of task ids that have no task account. Program versions before 0.2.9
+/// Clears the exists bit of task ids that have no task account. Program versions before 0.2.8
 /// could set the bit of a returned task and then fail to create its account, so these ids stay
 /// marked as used and no instruction can free them.
 #[derive(Accounts)]
@@ -42,7 +42,12 @@ pub fn handler<'info>(
             ctx.program_id,
         );
         require_keys_eq!(key, task.key(), ErrorCode::InvalidTaskPDA);
-        require!(task.data_is_empty(), ErrorCode::TaskAccountExists);
+        // An address with no account reads as empty and owned by the system program. Any other
+        // owner means the address holds an account, even when its data is empty.
+        require!(
+            task.data_is_empty() && *task.owner == System::id(),
+            ErrorCode::TaskAccountExists
+        );
         ctx.accounts.task_queue.set_task_exists(*id, false)?;
     }
     Ok(())

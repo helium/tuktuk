@@ -1184,7 +1184,7 @@ fn a_task_whose_id_is_not_below_the_capacity_does_not_run() {
     assert_eq!(
         code(tuktuk::error::ErrorCode::InvalidTaskId),
         Some(6014),
-        "the refusal should keep the code that callers already know"
+        "InvalidTaskId should keep its number, 6014"
     );
     assert!(
         task_account_exists(&ctx.svm, &task),
@@ -3203,7 +3203,7 @@ fn read_task_queue(svm: &LiteSVM, task_queue: &Pubkey) -> tuktuk::state::TaskQue
 }
 
 /// Sets the exists bit of `id` with no task account, which is the state that program versions
-/// before 0.2.9 left behind.
+/// before 0.2.8 left behind.
 fn orphan_task_id(ctx: &mut Ctx, id: u16) {
     let mut task_queue = read_task_queue(&ctx.svm, &ctx.task_queue);
     task_queue
@@ -3287,6 +3287,36 @@ fn a_task_id_with_a_task_account_is_not_freed() {
         code(tuktuk::error::ErrorCode::TaskAccountExists)
     );
     assert!(task_id_exists(&ctx, 0));
+}
+
+#[test]
+fn a_task_id_whose_task_address_the_program_owns_is_not_freed() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    orphan_task_id(&mut ctx, 3);
+    let auth = ctx.auth.insecure_clone();
+    let task = task_pda(&ctx.task_queue, 3).0;
+    ctx.svm
+        .set_account(
+            task,
+            Account {
+                lamports: 1_000_000,
+                data: vec![],
+                owner: tuktuk::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .expect("write the task address");
+
+    let result = clear_orphaned_task_ids(&mut ctx, &auth, vec![3], vec![task]);
+
+    assert_eq!(
+        refusal(&result),
+        code(tuktuk::error::ErrorCode::TaskAccountExists),
+        "only an id whose task address the system program owns has no task account: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert!(task_id_exists(&ctx, 3));
 }
 
 #[test]
@@ -3398,4 +3428,60 @@ fn a_task_is_not_queued_while_its_instructions_run() {
         result.as_ref().err().map(|e| (&e.err, &e.meta.logs))
     );
     assert!(task_account_exists(&ctx.svm, &task));
+}
+
+#[test]
+fn custom_signer_seeds_sign_only_for_the_task_queue_that_derived_them() {
+    let mut ctx = setup(100, 10_000, 100_000);
+    let seed = b"seed".to_vec();
+    let (signer, signer_bump) =
+        Pubkey::find_program_address(&[b"custom", ctx.task_queue.as_ref(), &seed], &tuktuk::ID);
+    ctx.svm
+        .airdrop(&signer, 1_000_000_000)
+        .expect("fund the signer");
+
+    replace_task_queue_as_a_new_owner(&mut ctx);
+    // The seeds must also make an address under the new queue, so that the refusal below is
+    // about the signature and not about the seeds.
+    Pubkey::create_program_address(
+        &[b"custom", ctx.task_queue.as_ref(), &seed, &[signer_bump]],
+        &tuktuk::ID,
+    )
+    .expect("the seeds should make an address under the new task queue");
+
+    let destination = Pubkey::new_unique();
+    let transaction = CompiledTransactionV0 {
+        num_rw_signers: 1,
+        num_ro_signers: 0,
+        num_rw: 1,
+        accounts: vec![signer, destination, system_program::ID],
+        instructions: vec![CompiledInstructionV0 {
+            program_id_index: 2,
+            accounts: vec![0, 1],
+            data: solana_sdk::system_instruction::transfer(&signer, &destination, 500_000_000).data,
+        }],
+        signer_seeds: vec![vec![seed, vec![signer_bump]]],
+    };
+    let _ = queue(&mut ctx, 0, TriggerV0::Now, transaction, 0).expect("queue the task");
+    let turner = ctx.turner();
+    let named = vec![
+        AccountMeta::new(signer, false),
+        AccountMeta::new(destination, false),
+        AccountMeta::new_readonly(system_program::ID, false),
+    ];
+    let result = run_task_named(&mut ctx, 0, &turner, named, vec![], vec![]);
+
+    assert!(
+        matches!(
+            result.as_ref().err().map(|e| &e.err),
+            Some(TransactionError::InstructionError(
+                _,
+                InstructionError::MissingRequiredSignature
+            ))
+        ),
+        "a task of another task queue should not sign as the signer: {:?}",
+        result.as_ref().err().map(|e| &e.err)
+    );
+    assert_eq!(lamports(&ctx.svm, &signer), 1_000_000_000);
+    assert_eq!(lamports(&ctx.svm, &destination), 0);
 }

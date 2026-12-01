@@ -32,7 +32,9 @@ pub enum VerifyRunningRemoteTaskError {
 ///
 /// For a `RemoteV0` task, `run_task_v0` verifies the ed25519 instruction ahead of it and checks
 /// that its `verification_hash` binds the signature to the task account and the account list. This
-/// helper re-reads the task account to confirm it is that kind of task.
+/// helper re-reads the task account to confirm it is that kind of task. While the task's
+/// instructions run, its account stays the one the run started with: a nested `run_task_v0` fails
+/// with `MustBeTopLevel`, and a `dequeue_task_v0` of the running task fails with `TaskNotQueued`.
 ///
 /// This proves the *shape* of the running task, not the *content* of any one instruction. The
 /// `verification_hash` binds the task account and the account list, but not the instruction data,
