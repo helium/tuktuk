@@ -29,7 +29,7 @@ export async function createCronJob(program: Program<Cron>, {
   tuktukProgram: Program<Tuktuk>,
   taskQueue: PublicKey,
   args: InitializeCronJobArgsV0
-}): Promise<MethodsBuilder<Cron, Cron["instructions"][3]>> {
+}): Promise<MethodsBuilder<Cron, Extract<Cron["instructions"][number], { name: "initializeCronJobV0" }>>> {
   const userCronJobsK = userCronJobsKey(program.provider.wallet!.publicKey)[0];
   const userCronJobs = await program.account.userCronJobsV0.fetchNullable(userCronJobsK);
   const nextCronJobId = userCronJobs?.nextCronJobId ?? 0;
