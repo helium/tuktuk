@@ -91,6 +91,17 @@ impl LookupTableResolver for SolanaRpcClient {
     }
 }
 
+/// Decodes an account that exists on chain. An account with no data has no
+/// state to decode, so it reads as `None`, the same as a missing account.
+fn decode_anchor_account<T: AccountDeserialize>(account: Account) -> Result<Option<T>, Error> {
+    if account.data.is_empty() {
+        return Ok(None);
+    }
+    T::try_deserialize(&mut account.data.as_ref())
+        .map(Some)
+        .map_err(Error::from)
+}
+
 #[async_trait::async_trait]
 impl GetAnchorAccount for SolanaRpcClient {
     async fn anchor_account<T: AccountDeserialize>(
@@ -100,10 +111,9 @@ impl GetAnchorAccount for SolanaRpcClient {
         self.account(pubkey)
             .and_then(|maybe_account| async move {
                 maybe_account
-                    .map(|account| {
-                        T::try_deserialize(&mut account.data.as_ref()).map_err(Error::from)
-                    })
+                    .map(decode_anchor_account::<T>)
                     .transpose()
+                    .map(Option::flatten)
             })
             .await
     }
@@ -117,10 +127,9 @@ impl GetAnchorAccount for SolanaRpcClient {
             .into_iter()
             .map(|(pubkey, maybe_account)| {
                 maybe_account
-                    .map(|account| {
-                        T::try_deserialize(&mut account.data.as_ref()).map_err(Error::from)
-                    })
+                    .map(decode_anchor_account::<T>)
                     .transpose()
+                    .map(Option::flatten)
                     .map(|deser_account| (pubkey, deser_account))
             })
             .try_collect()
@@ -150,5 +159,57 @@ impl GetAnchorAccount for Client {
         pubkeys: &[Pubkey],
     ) -> Result<Vec<(Pubkey, Option<T>)>, Error> {
         self.solana_client.anchor_accounts(pubkeys).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anchor_lang::AccountSerialize;
+    use tuktuk_program::TuktukConfigV0;
+
+    use super::*;
+
+    fn account_with(data: Vec<u8>, owner: Pubkey) -> Account {
+        Account {
+            lamports: 1_000_000,
+            data,
+            owner,
+            executable: false,
+            rent_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn an_account_with_no_data_reads_as_missing() {
+        let account = account_with(Vec::new(), solana_sdk::system_program::ID);
+
+        let decoded = decode_anchor_account::<TuktukConfigV0>(account).unwrap();
+
+        assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn an_account_with_state_decodes() {
+        let config = TuktukConfigV0 {
+            min_task_queue_id: 2,
+            next_task_queue_id: 5,
+            authority: Pubkey::new_unique(),
+            min_deposit: 0,
+            bump_seed: 255,
+        };
+        let mut data = Vec::new();
+        config.try_serialize(&mut data).unwrap();
+        let account = account_with(data, tuktuk_program::tuktuk::ID);
+
+        let decoded = decode_anchor_account::<TuktukConfigV0>(account).unwrap();
+
+        assert_eq!(decoded.map(|c| c.next_task_queue_id), Some(5));
+    }
+
+    #[test]
+    fn an_account_with_other_state_is_an_error() {
+        let account = account_with(vec![1; 16], tuktuk_program::tuktuk::ID);
+
+        assert!(decode_anchor_account::<TuktukConfigV0>(account).is_err());
     }
 }
