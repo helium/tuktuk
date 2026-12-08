@@ -394,16 +394,10 @@ pub mod task_queue {
     use tuktuk::accounts::TuktukConfigV0;
     use tuktuk_program::types::{UpdateTaskQueueArgsV0, WithdrawTaskQueueSurplusArgsV0};
 
-    use solana_account_decoder::UiAccountEncoding;
-    use solana_rpc_client_api::{
-        config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
-        filter::{Memcmp, RpcFilterType},
-    };
-
     use self::tuktuk::types::InitializeTaskQueueArgsV0;
     use super::*;
     use crate::{
-        client::{GetAnchorAccount, SolanaRpcClient},
+        client::GetAnchorAccount,
         compiled_transaction::next_available_task_ids_excluding_in_progress,
     };
 
@@ -470,51 +464,6 @@ pub mod task_queue {
         let queue_ids = config.min_task_queue_id..config.next_task_queue_id;
         let queue_keys = queue_ids.map(|id| self::key(config_key, id)).collect_vec();
         Ok(queue_keys)
-    }
-
-    /// Account filters that match every TaskQueueV0 under `config_key`.
-    pub fn existing_filters(config_key: &Pubkey) -> Vec<RpcFilterType> {
-        vec![
-            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(
-                0,
-                tuktuk::accounts::TaskQueueV0::DISCRIMINATOR,
-            )),
-            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(8, config_key.as_ref())),
-        ]
-    }
-
-    /// Finds every live task queue with an id below `config.next_task_queue_id`.
-    ///
-    /// `config.min_task_queue_id` is not a safe lower bound: old state can leave live
-    /// queues below it. This reads the accounts that exist, not an id range.
-    /// Queues at `next_task_queue_id` or above belong to `on_new`.
-    pub async fn existing(
-        client: &SolanaRpcClient,
-        config_key: &Pubkey,
-        config: &TuktukConfigV0,
-    ) -> Result<Vec<(Pubkey, tuktuk::accounts::TaskQueueV0)>, Error> {
-        let accounts = client
-            .get_program_accounts_with_config(
-                &tuktuk::ID,
-                RpcProgramAccountsConfig {
-                    filters: Some(existing_filters(config_key)),
-                    account_config: RpcAccountInfoConfig {
-                        encoding: Some(UiAccountEncoding::Base64),
-                        commitment: Some(client.commitment()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let mut queues = Vec::with_capacity(accounts.len());
-        for (key, account) in accounts {
-            let queue = tuktuk::accounts::TaskQueueV0::try_deserialize(&mut account.data.as_ref())?;
-            if queue.id < config.next_task_queue_id {
-                queues.push((key, queue));
-            }
-        }
-        Ok(queues)
     }
 
     pub async fn create<C: GetAnchorAccount>(
@@ -789,103 +738,6 @@ pub mod task_queue {
         });
 
         Ok((result, unsubscribe))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::collections::HashMap;
-
-        use solana_account_decoder::encode_ui_account;
-        use solana_rpc_client_api::{request::RpcRequest, response::RpcKeyedAccount};
-        use solana_sdk::account::Account;
-
-        use super::*;
-
-        fn queue(id: u32) -> tuktuk::accounts::TaskQueueV0 {
-            tuktuk::accounts::TaskQueueV0 {
-                tuktuk_config: config_key(),
-                id,
-                update_authority: Pubkey::new_unique(),
-                reserved: Pubkey::default(),
-                min_crank_reward: 1,
-                uncollected_protocol_fees: 0,
-                capacity: 8,
-                created_at: 0,
-                updated_at: 0,
-                bump_seed: 255,
-                task_bitmap: vec![0],
-                name: format!("queue-{id}"),
-                lookup_tables: vec![],
-                num_queue_authorities: 0,
-                stale_task_age: 0,
-            }
-        }
-
-        fn keyed(id: u32) -> RpcKeyedAccount {
-            let key = key(&config_key(), id);
-            let mut data = Vec::new();
-            queue(id).try_serialize(&mut data).unwrap();
-            let account = Account {
-                lamports: 1,
-                data,
-                owner: tuktuk::ID,
-                executable: false,
-                rent_epoch: 0,
-            };
-            RpcKeyedAccount {
-                pubkey: key.to_string(),
-                account: encode_ui_account(&key, &account, UiAccountEncoding::Base64, None, None),
-            }
-        }
-
-        #[tokio::test]
-        async fn existing_finds_live_queues_below_min_task_queue_id() {
-            let config = TuktukConfigV0 {
-                min_task_queue_id: 2,
-                next_task_queue_id: 5,
-                authority: Pubkey::new_unique(),
-                min_deposit: 0,
-                bump_seed: 255,
-            };
-            let response = [0, 1, 3, 7].map(keyed).to_vec();
-            let client = SolanaRpcClient::new_mock_with_mocks(
-                "succeeds".to_string(),
-                HashMap::from([(
-                    RpcRequest::GetProgramAccounts,
-                    serde_json::to_value(response).unwrap(),
-                )]),
-            );
-
-            let found = existing(&client, &config_key(), &config).await.unwrap();
-
-            let ids = found.iter().map(|(_, queue)| queue.id).collect_vec();
-            assert_eq!(ids, vec![0, 1, 3]);
-            for (found_key, queue) in found {
-                assert_eq!(found_key, key(&config_key(), queue.id));
-            }
-        }
-
-        #[test]
-        fn existing_filters_match_task_queue_discriminator_and_config() {
-            let config_key = config_key();
-            let mut data = Vec::new();
-            queue(0).try_serialize(&mut data).unwrap();
-            let mut other_config = queue(0);
-            other_config.tuktuk_config = Pubkey::new_unique();
-            let mut other_data = Vec::new();
-            other_config.try_serialize(&mut other_data).unwrap();
-
-            let filters = existing_filters(&config_key);
-
-            assert!(filters.iter().all(|filter| match filter {
-                RpcFilterType::Memcmp(memcmp) => memcmp.bytes_match(&data),
-                _ => false,
-            }));
-            assert!(!filters.iter().all(|filter| match filter {
-                RpcFilterType::Memcmp(memcmp) => memcmp.bytes_match(&other_data),
-                _ => false,
-            }));
-        }
     }
 }
 
