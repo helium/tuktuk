@@ -1,7 +1,7 @@
 use futures::TryStreamExt;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 use tuktuk::{config_key, task_queue};
-use tuktuk_program::{TaskQueueV0, TuktukConfigV0};
+use tuktuk_program::TuktukConfigV0;
 use tuktuk_sdk::{client::*, prelude::*};
 
 use super::args::WatcherArgs;
@@ -23,10 +23,7 @@ pub async fn get_and_watch_task_queues(
         .await?
         .ok_or(anyhow::anyhow!("Tuktuk config not found"))?;
 
-    let task_queue_keys = task_queue::keys(&config_key, &config)?;
-    let task_queues = rpc_client
-        .anchor_accounts::<TaskQueueV0>(&task_queue_keys)
-        .await?;
+    let task_queues = task_queue::existing(rpc_client.as_ref(), &config_key, &config).await?;
 
     let (stream, unsub) = task_queue::on_new(
         rpc_client.as_ref(),
@@ -36,17 +33,15 @@ pub async fn get_and_watch_task_queues(
     )
     .await?;
 
-    for (task_queue_key, maybe_task_queue) in task_queues {
+    for (task_queue_key, task_queue) in task_queues {
         let args = args.clone();
-        if let Some(task_queue) = maybe_task_queue {
-            if task_queue.min_crank_reward >= args.min_crank_fee {
-                handle.start(SubsystemBuilder::new("task-queue-watcher", {
-                    let queues_store = queues_store.clone();
-                    move |handle| {
-                        get_and_watch_tasks(task_queue_key, task_queue, args, handle, queues_store)
-                    }
-                }));
-            }
+        if task_queue.min_crank_reward >= args.min_crank_fee {
+            handle.start(SubsystemBuilder::new("task-queue-watcher", {
+                let queues_store = queues_store.clone();
+                move |handle| {
+                    get_and_watch_tasks(task_queue_key, task_queue, args, handle, queues_store)
+                }
+            }));
         }
     }
 
